@@ -27,7 +27,6 @@ def load_data():
     readings["ts"] = pd.to_datetime(readings["ts"], utc=True)
     readings["ts_ist"] = readings["ts"].dt.tz_convert("Asia/Kolkata")
     readings["date"] = readings["ts_ist"].dt.strftime("%Y-%m-%d")
-
     readings["traffic_gb"] = readings["traffic_bytes"] / 1_000_000_000
 
     readings = readings.merge(
@@ -95,7 +94,7 @@ fig_traffic = px.line(
 
 st.plotly_chart(fig_traffic, use_container_width=True)
 
-# Cell heatmap
+# Cell availability heatmap
 st.subheader("🔥 Cell Availability Heatmap")
 
 heat_data = filtered.copy()
@@ -233,51 +232,67 @@ if not incidents_df.empty:
 else:
     st.success("No incidents detected for the selected filters.")
 
-# Sleeping cell detection
+# Sleeping cell detection - same logic as pipeline.py
 st.subheader("😴 Sleeping Cell Suspects")
-
-dates = sorted(readings["date"].unique())
 
 sleeping = []
 
+sleeping_readings = filtered.copy()
+
+dates = sorted(sleeping_readings["date"].unique())
+
 if len(dates) >= 2:
-    first_day = readings[readings["date"] == dates[0]].copy()
-    second_day = readings[readings["date"] == dates[1]].copy()
+    first_day = sleeping_readings[
+        sleeping_readings["date"] == dates[0]
+    ]
 
-    first_day["time"] = first_day["ts_ist"].dt.strftime("%H:%M")
-    second_day["time"] = second_day["ts_ist"].dt.strftime("%H:%M")
+    second_day = sleeping_readings[
+        sleeping_readings["date"] == dates[1]
+    ]
 
-    for cell_id in sorted(readings["cell_id"].unique()):
-        before = first_day[
-            first_day["cell_id"] == cell_id
-        ].set_index("time")
+    for cell_id, rows in sleeping_readings.groupby("cell_id"):
 
-        after = second_day[
-            second_day["cell_id"] == cell_id
-        ].set_index("time")
+        day1 = {}
+        day2 = {}
 
-        common = before.index.intersection(after.index)
+        cell_first = first_day[first_day["cell_id"] == cell_id]
+        cell_second = second_day[second_day["cell_id"] == cell_id]
 
-        if len(common) < 200:
-            continue
+        for _, row in cell_first.iterrows():
+            ts = row["ts_ist"]
+            slot = ts.hour * 12 + ts.minute // 5
+            day1[slot] = row
 
-        active_before = (
-            before.loc[common, "traffic_bytes"] > 0
-        ).sum()
+        for _, row in cell_second.iterrows():
+            ts = row["ts_ist"]
+            slot = ts.hour * 12 + ts.minute // 5
+            day2[slot] = row
 
-        zero_after = (
-            after.loc[common, "traffic_bytes"] == 0
-        ).sum()
+        zero_streak = 0
+        longest_streak = 0
+        suspicious = False
 
-        zero_ratio = zero_after / len(common)
+        for slot, today in sorted(day2.items()):
+            yesterday = day1.get(slot)
 
-        if active_before >= 100 and zero_ratio >= 0.80:
+            if (
+                yesterday is not None
+                and yesterday["traffic_bytes"] > 0
+                and today["traffic_bytes"] == 0
+                and today["avail_sec"] > 0
+            ):
+                zero_streak += 1
+                longest_streak = max(longest_streak, zero_streak)
+
+                if zero_streak >= 6:
+                    suspicious = True
+            else:
+                zero_streak = 0
+
+        if suspicious:
             sleeping.append({
                 "cell_id": cell_id,
-                "matching_intervals": len(common),
-                "active_before": int(active_before),
-                "zero_traffic_after": int(zero_after),
-                "zero_ratio_percent": round(zero_ratio * 100, 2)
+                "longest_zero_traffic_streak": longest_streak
             })
 
 if sleeping:
